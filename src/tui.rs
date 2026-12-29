@@ -609,9 +609,11 @@ mod tests {
             buffer[(column(&buffer, 3, "unknown"), 3)].fg,
             Color::DarkGray
         );
-        assert!(buffer[(column(&buffer, 2, "unknown"), 2)]
-            .modifier
-            .contains(Modifier::REVERSED));
+        assert!(
+            buffer[(column(&buffer, 2, "unknown"), 2)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
     }
 
     #[test]
