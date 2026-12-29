@@ -5,6 +5,7 @@ use crate::color::{self, Palette};
 use crate::format::{human_age, iec_size};
 use crate::output::{Row, SortKey, display_location, order};
 use crate::{size, walk};
+use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
