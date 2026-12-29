@@ -1,7 +1,7 @@
 //! Output modes: table, JSON, print-links, delete.
 
 use crate::format::{human_age, iec_size};
-use crate::walk::{source_kind, SourceKind};
+use crate::walk::{SourceKind, source_kind};
 use clap::ValueEnum;
 use serde::Serialize;
 use std::cmp::Ordering;
