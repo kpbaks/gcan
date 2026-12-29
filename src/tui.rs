@@ -3,14 +3,13 @@
 use crate::cache::{self, Cache};
 use crate::color::{self, Palette};
 use crate::format::{human_age, iec_size};
-use crate::output::{display_location, order, Row, SortKey};
+use crate::output::{Row, SortKey, display_location, order};
 use crate::{size, walk};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row as TRow, Table, TableState};
-use ratatui::Frame;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -433,7 +432,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
     fn row(loc: &str, age: u64, deletable: bool, protected: bool) -> Row {
         Row {
