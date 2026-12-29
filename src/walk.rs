@@ -1,10 +1,11 @@
 //! Walk the gcroots tree and group the roots.
 
+use clap::ValueEnum;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,11 +14,25 @@ pub enum Kind {
     Single,
 }
 
-impl Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SourceKind {
+    Direnv,
+    GitHooks,
+    HomeManager,
+    Tack,
+    NixBuild,
+    Unknown,
+}
+
+impl SourceKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Kind::Direnv => "direnv",
-            Kind::Single => "single",
+            SourceKind::Direnv => "direnv",
+            SourceKind::GitHooks => "git-hooks",
+            SourceKind::HomeManager => "home-manager",
+            SourceKind::Tack => "tack",
+            SourceKind::NixBuild => "nix-build",
+            SourceKind::Unknown => "unknown",
         }
     }
 }
@@ -258,11 +273,84 @@ fn is_regenerable_pin(indirect: &Path) -> bool {
     indirect.file_name().and_then(|n| n.to_str()) == Some("flake-registry.json")
 }
 
+pub fn source_kind(kind: Kind, loc: &str, home: Option<&Path>) -> SourceKind {
+    if kind == Kind::Direnv {
+        return SourceKind::Direnv;
+    }
+
+    let path = Path::new(loc);
+    let home = home.filter(|home| !home.as_os_str().is_empty());
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let parent = path.parent();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let profiles = parent.is_some_and(|parent| {
+        parent.file_name().is_some_and(|name| name == "profiles")
+            || (parent
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "per-user")
+                && parent
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == "profiles"))
+    });
+    let home_manager = profiles
+        && name
+            .strip_prefix("home-manager-")
+            .and_then(|s| s.strip_suffix("-link"))
+            .is_some_and(digits);
+    let tack_state = home
+        .and_then(|home| path.strip_prefix(home.join(".local/state/tack")).ok())
+        .is_some_and(|rest| {
+            let mut parts = rest.components();
+            matches!(parts.next(), Some(Component::Normal(_)))
+                && matches!(parts.next(), Some(Component::Normal(s)) if s == "gcroots")
+                && matches!(parts.next(), Some(Component::Normal(_)))
+                && parts.all(|part| matches!(part, Component::Normal(_)))
+        });
+    let tack_project = name == "patched"
+        && parent.and_then(Path::file_name).and_then(|s| s.to_str()) == Some(".tack");
+    let result = name == "result"
+        || name.strip_prefix("result-").is_some_and(|suffix| {
+            let mut parts = suffix.splitn(2, '-');
+            let first = parts.next().unwrap_or("");
+            let output = |s: &str| {
+                s.bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && s.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+')
+                    })
+            };
+            if digits(first) {
+                parts.next().is_none_or(output)
+            } else {
+                output(suffix)
+            }
+        });
+
+    if name == ".pre-commit-config.yaml" {
+        SourceKind::GitHooks
+    } else if home_manager {
+        SourceKind::HomeManager
+    } else if tack_state || tack_project {
+        SourceKind::Tack
+    } else if result {
+        SourceKind::NixBuild
+    } else {
+        SourceKind::Unknown
+    }
+}
+
 /// Determine the group key, display location, and kind for an indirect path.
 fn classify(indirect: &str) -> (String, String, Kind) {
     if let Some(idx) = indirect.find("/.direnv/") {
         let key = indirect[..idx].to_string();
-        let loc = format!("{key}/.direnv/  (direnv)");
+        let loc = format!("{key}/.direnv/");
         (key, loc, Kind::Direnv)
     } else {
         (indirect.to_string(), indirect.to_string(), Kind::Single)
@@ -321,13 +409,191 @@ mod tests {
     fn classify_direnv_vs_single() {
         let (k, l, kind) = classify("/home/u/proj/.direnv/flake-inputs/xyz-source");
         assert_eq!(k, "/home/u/proj");
-        assert_eq!(l, "/home/u/proj/.direnv/  (direnv)");
+        assert_eq!(l, "/home/u/proj/.direnv/");
         assert!(kind == Kind::Direnv);
 
         let (k, l, kind) = classify("/home/u/proj/result-1");
         assert_eq!(k, "/home/u/proj/result-1");
         assert_eq!(l, "/home/u/proj/result-1");
         assert!(kind == Kind::Single);
+    }
+
+    #[test]
+    fn source_kind_names_match_clap_values() {
+        let cases = [
+            (SourceKind::Direnv, "direnv"),
+            (SourceKind::GitHooks, "git-hooks"),
+            (SourceKind::HomeManager, "home-manager"),
+            (SourceKind::Tack, "tack"),
+            (SourceKind::NixBuild, "nix-build"),
+            (SourceKind::Unknown, "unknown"),
+        ];
+        assert_eq!(SourceKind::value_variants().len(), cases.len());
+        for (kind, name) in cases {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.to_possible_value().unwrap().get_name(), name);
+        }
+    }
+
+    #[test]
+    fn source_kind_standalone_heuristics() {
+        use SourceKind::{GitHooks, HomeManager, NixBuild, Tack, Unknown};
+
+        let cases = [
+            ("/project/.pre-commit-config.yaml", GitHooks),
+            ("/project/.pre-commit-config.yaml.bak", Unknown),
+            ("/project/.pre-commit-config.yml", Unknown),
+            ("/project/.pre-commit-config.yaml/child", Unknown),
+            ("/nix/var/nix/profiles/home-manager-42-link", HomeManager),
+            ("/nix/var/nix/profiles/home-manager-0-link", HomeManager),
+            (
+                "/nix/var/nix/profiles/per-user/alice/home-manager-1-link",
+                HomeManager,
+            ),
+            (
+                "/nix/var/nix/notprofiles/per-user/alice/home-manager-1-link",
+                Unknown,
+            ),
+            ("/nix/var/nix/profiles/home-manager--link", Unknown),
+            ("/nix/var/nix/profiles/home-manager-1x-link", Unknown),
+            ("/nix/var/nix/profiles/home-manager-١-link", Unknown),
+            ("/nix/var/nix/profiles/home-manager-1-link-old", Unknown),
+            ("/nix/var/nix/notprofiles/home-manager-1-link", Unknown),
+            ("/nix/var/nix/profiles/other-home-manager-1-link", Unknown),
+            ("/home/user/.local/state/tack/abc/gcroots/nixpkgs", Tack),
+            (
+                "/home/user/.local/state/tack/abc/gcroots/inputs/nixpkgs",
+                Tack,
+            ),
+            ("/home/user/.local/state/tack/abc/gcroots", Unknown),
+            ("/home/user/.local/state/tack/gcroots/nixpkgs", Unknown),
+            (
+                "/home/user/.local/state/tack/abc/not-gcroots/nixpkgs",
+                Unknown,
+            ),
+            ("/home/other/.local/state/tack/abc/gcroots/nixpkgs", Unknown),
+            (
+                "/home/user/.local/state/tack/../abc/gcroots/nixpkgs",
+                Unknown,
+            ),
+            ("/home/user/.local/state/tack/abc/gcroots/../root", Unknown),
+            ("/project/.tack/patched", Tack),
+            ("/project/.tack/patched/child", Unknown),
+            ("/project/not.tack/patched", Unknown),
+            ("/project/.tack/patched-old", Unknown),
+            ("/project/result", NixBuild),
+            ("/project/result-1", NixBuild),
+            ("/project/result-dev", NixBuild),
+            ("/project/result-2-dev", NixBuild),
+            ("/project/result-12-lib_debug", NixBuild),
+            ("/project/result-1dev", NixBuild),
+            ("/project/result-2-3.lib+debug", NixBuild),
+            ("/project/result-_dev", NixBuild),
+            ("/project/results", Unknown),
+            ("/project/my-result", Unknown),
+            ("/project/result-", Unknown),
+            ("/project/result-1-", Unknown),
+            ("/project/result--dev", Unknown),
+            ("/project/result-.dev", Unknown),
+            ("/project/result-1-+dev", Unknown),
+            ("/project/result-dev!", Unknown),
+            ("/project/result-1/child", Unknown),
+        ];
+        for (loc, expected) in cases {
+            assert_eq!(
+                source_kind(Kind::Single, loc, Some(Path::new("/home/user"))),
+                expected,
+                "{loc}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_kind_home_and_precedence() {
+        let tack = "/home/user/.local/state/tack/id/gcroots/root";
+        assert_eq!(source_kind(Kind::Single, tack, None), SourceKind::Unknown);
+        assert_eq!(
+            source_kind(Kind::Single, tack, Some(Path::new(""))),
+            SourceKind::Unknown
+        );
+        assert_eq!(
+            source_kind(Kind::Single, tack, Some(Path::new("/home/user/"))),
+            SourceKind::Tack
+        );
+        assert_eq!(
+            source_kind(Kind::Single, "/project/.tack/patched", None),
+            SourceKind::Tack
+        );
+        for (loc, expected) in [
+            (
+                "/home/user/.local/state/tack/id/gcroots/.pre-commit-config.yaml",
+                SourceKind::GitHooks,
+            ),
+            (
+                "/home/user/.local/state/tack/id/gcroots/profiles/home-manager-1-link",
+                SourceKind::HomeManager,
+            ),
+            (
+                "/home/user/.local/state/tack/id/gcroots/result",
+                SourceKind::Tack,
+            ),
+        ] {
+            assert_eq!(
+                source_kind(Kind::Single, loc, Some(Path::new("/home/user"))),
+                expected
+            );
+            assert_eq!(
+                source_kind(Kind::Direnv, loc, Some(Path::new("/home/user"))),
+                SourceKind::Direnv
+            );
+        }
+        assert_eq!(
+            source_kind(Kind::Direnv, "/unknown", None),
+            SourceKind::Direnv
+        );
+    }
+
+    #[test]
+    fn direnv_scan_keeps_group_identity_and_deletion_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("gcan-walk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let roots = dir.join("gcroots");
+        let project = dir.join("project");
+        let indirect_dir = project.join(".direnv");
+        fs::create_dir_all(&roots).unwrap();
+        fs::create_dir_all(&indirect_dir).unwrap();
+        let first = indirect_dir.join("current-system");
+        let second = indirect_dir.join("result");
+        symlink("/nonexistent/store-path", &first).unwrap();
+        symlink("/nonexistent/store-path", &second).unwrap();
+        symlink(&first, roots.join("a")).unwrap();
+        symlink(&second, roots.join("b")).unwrap();
+
+        let groups = scan(&roots);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.key, project.to_str().unwrap());
+        assert_eq!(group.loc, format!("{}/.direnv/", project.display()));
+        assert!(group.kind == Kind::Direnv);
+        assert_eq!(
+            source_kind(group.kind, &group.loc, None),
+            SourceKind::Direnv
+        );
+        assert_eq!(
+            group.links,
+            vec![
+                first.to_string_lossy().to_string(),
+                second.to_string_lossy().to_string()
+            ]
+        );
+        assert!(group.members.is_empty());
+        assert_eq!(group.member_key(), "");
+        assert_eq!(group.count, 2);
+        assert!(group.protected);
+        assert!(!group.deletable());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

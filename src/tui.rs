@@ -28,6 +28,7 @@ struct App {
     sort: SortKey,
     desc: bool,
     show_all: bool,
+    kind: Option<walk::SourceKind>,
     /// Persistent predicate floor for the session.
     min_size: u64,
     min_age: u64,
@@ -48,10 +49,11 @@ impl App {
         min_size: u64,
         min_age: u64,
         sort: SortKey,
+        kind: Option<walk::SourceKind>,
         home: Option<PathBuf>,
         palette: Option<Palette>,
     ) -> App {
-        let rows = resolve_rows(&groups, &mut cache, now);
+        let rows = resolve_rows(&groups, &mut cache, now, home.as_deref());
         let mut app = App {
             dir: dir.to_path_buf(),
             cache,
@@ -65,11 +67,12 @@ impl App {
             sort,
             desc: sort.default_desc(),
             show_all,
+            kind,
             min_size,
             min_age,
             confirm: None,
             status: String::from(
-                "↑/↓ move · s/n/a sort · r reverse · t toggle · D delete · q quit",
+                "↑/↓ move · s/n/a/K sort · r reverse · t toggle · D delete · q quit",
             ),
         };
         app.rebuild_view();
@@ -79,7 +82,7 @@ impl App {
     /// Re-walk the gcroots tree and recompute sizes (after a deletion).
     fn rescan(&mut self) {
         let groups = walk::scan(&self.dir);
-        self.rows = resolve_rows(&groups, &mut self.cache, self.now);
+        self.rows = resolve_rows(&groups, &mut self.cache, self.now, self.home.as_deref());
         if self.use_cache {
             let _ = self.cache.save(&cache::default_path());
         }
@@ -94,7 +97,10 @@ impl App {
         let mut view: Vec<usize> = (0..rows.len())
             .filter(|&i| {
                 let r = &rows[i];
-                (show_all || r.deletable) && r.size >= min_size && r.age >= min_age
+                (show_all || r.deletable)
+                    && r.size >= min_size
+                    && r.age >= min_age
+                    && self.kind.is_none_or(|kind| r.kind == kind)
             })
             .collect();
         view.sort_by(|&a, &b| order(&rows[a], &rows[b], sort, desc));
@@ -144,12 +150,17 @@ impl App {
 }
 
 /// Compute a display row for every group (deletable or not), using the cache.
-fn resolve_rows(groups: &[walk::Group], cache: &mut Cache, now: u64) -> Vec<Row> {
+fn resolve_rows(
+    groups: &[walk::Group],
+    cache: &mut Cache,
+    now: u64,
+    home: Option<&Path>,
+) -> Vec<Row> {
     let refs: Vec<&walk::Group> = groups.iter().collect();
     let sizes = size::group_sizes(&refs, cache);
     refs.iter()
         .zip(&sizes)
-        .map(|(g, &sz)| Row::from_group(g, sz, now))
+        .map(|(g, &sz)| Row::from_group(g, sz, now, home))
         .collect()
 }
 
@@ -165,12 +176,13 @@ pub fn run(
     min_size: u64,
     min_age: u64,
     sort: SortKey,
+    kind: Option<walk::SourceKind>,
+    home: Option<PathBuf>,
 ) -> io::Result<()> {
     let palette = color::detect();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     eprintln!("scanning GC roots…");
     let mut app = App::new(
-        groups, cache, now, dir, use_cache, show_all, min_size, min_age, sort, home, palette,
+        groups, cache, now, dir, use_cache, show_all, min_size, min_age, sort, kind, home, palette,
     );
 
     let mut terminal = ratatui::init();
@@ -217,6 +229,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
             KeyCode::Char('s') => app.set_sort(SortKey::Size),
             KeyCode::Char('n') => app.set_sort(SortKey::Name),
             KeyCode::Char('a') => app.set_sort(SortKey::Age),
+            KeyCode::Char('K') => app.set_sort(SortKey::Kind),
             KeyCode::Char('r') => {
                 app.desc = !app.desc;
                 app.rebuild_view();
@@ -271,7 +284,7 @@ fn ui(frame: &mut Frame, app: &App) {
     );
     frame.render_widget(
         Paragraph::new(
-            "↑/↓ move   s size   n name   a age   r reverse   t toggle all   D delete   q quit",
+            "↑/↓ move   s size   n name   a age   K kind   r reverse   t toggle all   D delete   q quit",
         )
         .style(Style::new().fg(Color::DarkGray)),
         chunks[3],
@@ -305,6 +318,7 @@ fn table(frame: &mut Frame, area: Rect, app: &App) {
         cell_r("SIZE"),
         cell_r("AGE"),
         cell_r("ROOTS"),
+        Cell::from("KIND"),
         Cell::from("LOCATION"),
     ])
     .style(Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
@@ -340,13 +354,26 @@ fn table(frame: &mut Frame, area: Rect, app: &App) {
             Style::new().fg(Color::Rgb(r, g, b))
         });
         let age = cell_r(&human_age(r.age)).style(age_style.unwrap_or_default());
-        TRow::new([size, age, cell_r(&r.count.to_string()), Cell::from(loc)]).style(style)
+        let kind_style = app.palette.map(|palette| {
+            let (r, g, b) = color::kind_rgb(r.kind, palette);
+            Style::new().fg(Color::Rgb(r, g, b))
+        });
+        let kind = Cell::from(r.kind.as_str()).style(kind_style.unwrap_or_default());
+        TRow::new([
+            size,
+            age,
+            cell_r(&r.count.to_string()),
+            kind,
+            Cell::from(loc),
+        ])
+        .style(style)
     });
 
     let widths = [
         Constraint::Length(10),
         Constraint::Length(6),
         Constraint::Length(6),
+        Constraint::Length(12),
         Constraint::Min(20),
     ];
     let table = Table::new(rows, widths)
@@ -411,7 +438,7 @@ mod tests {
             newest_mtime: 0,
             count: 1,
             loc: loc.to_string(),
-            kind: "single",
+            kind: walk::SourceKind::Unknown,
             links: vec![loc.to_string()],
             deletable,
             protected,
@@ -430,6 +457,7 @@ mod tests {
             0,
             0,
             SortKey::Name,
+            None,
             home.map(PathBuf::from),
             palette,
         );
@@ -557,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn no_palette_leaves_size_and_age_uncolored() {
+    fn no_palette_leaves_size_age_and_kind_uncolored() {
         let app = app(
             vec![row("/a", 7200, true, false), row("/b", 3600, false, true)],
             None,
@@ -568,6 +596,167 @@ mod tests {
         assert_eq!(buffer[(column(&buffer, 3, "1h"), 3)].fg, Color::DarkGray);
         assert_eq!(buffer[(column(&buffer, 2, "2.0KB"), 2)].fg, Color::Reset);
         assert_eq!(buffer[(column(&buffer, 3, "2.0KB"), 3)].fg, Color::DarkGray);
+        assert_eq!(buffer[(column(&buffer, 2, "unknown"), 2)].fg, Color::Reset);
+        assert_eq!(
+            buffer[(column(&buffer, 3, "unknown"), 3)].fg,
+            Color::DarkGray
+        );
+        assert!(buffer[(column(&buffer, 2, "unknown"), 2)]
+            .modifier
+            .contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn kind_column_alignment_colors_and_highlight() {
+        use walk::SourceKind::*;
+
+        let kinds = [Direnv, GitHooks, HomeManager, Tack, NixBuild, Unknown];
+        for palette in [
+            Palette::default(),
+            Palette {
+                dark: false,
+                background: (255, 255, 255),
+            },
+        ] {
+            let rows = kinds
+                .iter()
+                .enumerate()
+                .map(|(i, &kind)| {
+                    let mut r = row(&format!("/item{i}"), 3600, i != 1, i == 1);
+                    r.kind = kind;
+                    r
+                })
+                .collect();
+            let buffer = render(&app(rows, Some(palette), None));
+            let kind_x = column(&buffer, 1, "KIND");
+            let location_x = column(&buffer, 1, "LOCATION");
+            assert_eq!(location_x - kind_x, 13);
+            for (i, &kind) in kinds.iter().enumerate() {
+                let y = i as u16 + 2;
+                assert_eq!(column(&buffer, y, kind.as_str()), kind_x);
+                assert_eq!(column(&buffer, y, &format!("/item{i}")), location_x);
+                let (r, g, b) = color::kind_rgb(kind, palette);
+                let cell = &buffer[(kind_x, y)];
+                assert_eq!(cell.fg, Color::Rgb(r, g, b));
+                assert_eq!(cell.modifier.contains(Modifier::REVERSED), i == 0);
+            }
+            assert!(line(&buffer, 3).contains("[protected]"));
+            assert_eq!(buffer[(location_x, 3)].fg, Color::DarkGray);
+            assert!(line(&buffer, 17).contains("K kind"));
+        }
+    }
+
+    #[test]
+    fn kind_sort_reverses_and_preserves_filter() {
+        use walk::SourceKind::*;
+
+        let mut rows = vec![
+            row("/z", 30, true, false),
+            row("/b", 30, true, false),
+            row("/a", 30, true, false),
+            row("/protected", 30, false, true),
+            row("/young", 10, true, false),
+            row("/small", 30, true, false),
+        ];
+        rows[0].kind = Tack;
+        rows[1].kind = Direnv;
+        rows[2].kind = Direnv;
+        rows[3].kind = Direnv;
+        rows[4].kind = Direnv;
+        rows[5].kind = Direnv;
+        rows[5].size = 1;
+        let mut app = app(rows, None, None);
+        app.min_size = 100;
+        app.min_age = 20;
+        app.show_all = false;
+        app.set_sort(SortKey::Kind);
+        assert!(!app.desc);
+        assert_eq!(
+            app.view
+                .iter()
+                .map(|&i| app.rows[i].loc.as_str())
+                .collect::<Vec<_>>(),
+            ["/a", "/b", "/z"]
+        );
+        app.set_sort(SortKey::Kind);
+        assert!(app.desc);
+        assert_eq!(
+            app.view
+                .iter()
+                .map(|&i| app.rows[i].loc.as_str())
+                .collect::<Vec<_>>(),
+            ["/z", "/a", "/b"]
+        );
+        app.kind = Some(Direnv);
+        app.selected = 2;
+        app.rebuild_view();
+        assert_eq!(
+            app.view
+                .iter()
+                .map(|&i| app.rows[i].loc.as_str())
+                .collect::<Vec<_>>(),
+            ["/a", "/b"]
+        );
+        assert_eq!(app.selected, 1);
+        app.show_all = true;
+        app.rebuild_view();
+        assert_eq!(
+            app.view
+                .iter()
+                .map(|&i| app.rows[i].loc.as_str())
+                .collect::<Vec<_>>(),
+            ["/a", "/b", "/protected"]
+        );
+        assert_eq!(app.total_reclaimable(), 2048 * 4 + 1);
+        app.set_sort(SortKey::Name);
+        assert!(app.view.iter().all(|&i| app.rows[i].kind == Direnv));
+    }
+
+    #[test]
+    fn rescan_preserves_kind_filter_and_captured_home() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("gcan-tui-test-{}", std::process::id()));
+        let home = dir.join("home");
+        let roots = dir.join("gcroots");
+        let tack = home.join(".local/state/tack/project/gcroots/pin");
+        let result = home.join("result");
+        std::fs::create_dir_all(tack.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&roots).unwrap();
+        symlink("/nonexistent-gcan-target", &tack).unwrap();
+        symlink("/nonexistent-gcan-target", &result).unwrap();
+        symlink(&tack, roots.join("tack")).unwrap();
+        symlink(&result, roots.join("result")).unwrap();
+
+        let mut app = App::new(
+            walk::scan(&roots),
+            Cache::empty(),
+            0,
+            &roots,
+            false,
+            true,
+            0,
+            0,
+            SortKey::Name,
+            Some(walk::SourceKind::Tack),
+            Some(home.clone()),
+            None,
+        );
+        assert_eq!(app.rows.len(), 2);
+        assert_eq!(app.view.len(), 1);
+        assert!(app.rows[app.view[0]].kind == walk::SourceKind::Tack);
+        assert!(line(&render(&app), 2).contains("~/.local/state/tack/project/gcroots/pin"));
+        app.show_all = false;
+        app.rebuild_view();
+        app.show_all = true;
+        app.rescan();
+        assert_eq!(app.view.len(), 1);
+        assert!(app.rows[app.view[0]].kind == walk::SourceKind::Tack);
+        assert!(line(&render(&app), 2).contains("~/.local/state/tack/project/gcroots/pin"));
+        app.home = None;
+        app.rescan();
+        assert!(app.view.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

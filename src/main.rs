@@ -13,7 +13,7 @@ mod walk;
 use cache::Cache;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use output::{Row, SortKey};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -78,6 +78,9 @@ struct FilterArgs {
     /// Only roots at least AGE old (e.g. 30d, 12h, 2w).
     #[arg(short = 'a', long = "min-age", value_name = "AGE")]
     min_age: Option<String>,
+
+    #[arg(long, value_enum, help = "Only roots of this kind")]
+    kind: Option<walk::SourceKind>,
 }
 
 #[derive(Args)]
@@ -159,6 +162,7 @@ fn main() -> ExitCode {
     }
     let now = g.now.unwrap_or_else(real_now);
     let groups = walk::scan(&g.gcroots);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut cache = if g.no_cache {
         Cache::empty()
     } else {
@@ -182,6 +186,8 @@ fn main() -> ExitCode {
                 min_size,
                 min_age,
                 a.sort,
+                a.filter.kind,
+                home,
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&format!("tui: {e}")),
@@ -193,12 +199,20 @@ fn main() -> ExitCode {
                 Ok(v) => v,
                 Err(e) => return fail(&e),
             };
-            let mut rows = build_rows(&groups, &mut cache, now, a.all, min_size, min_age);
+            let mut rows = build_rows(
+                &groups,
+                &mut cache,
+                now,
+                a.all,
+                min_size,
+                min_age,
+                a.filter.kind,
+                home.as_deref(),
+            );
             save_cache(&g, &cache);
             output::sort_rows(&mut rows, a.sort, a.sort.default_desc() ^ a.reverse);
             match a.format {
                 Format::Table => {
-                    let home = std::env::var_os("HOME").map(PathBuf::from);
                     let palette = color::detect();
                     print!(
                         "{}",
@@ -220,7 +234,16 @@ fn main() -> ExitCode {
                 Err(e) => return fail(&e),
             };
             // Delete only ever touches the deletable shortlist.
-            let mut rows = build_rows(&groups, &mut cache, now, false, min_size, min_age);
+            let mut rows = build_rows(
+                &groups,
+                &mut cache,
+                now,
+                false,
+                min_size,
+                min_age,
+                a.filter.kind,
+                home.as_deref(),
+            );
             save_cache(&g, &cache);
             output::sort_rows(&mut rows, SortKey::Size, true);
             match output::delete(&rows, a.yes) {
@@ -279,6 +302,7 @@ fn filters(f: &FilterArgs) -> Result<(u64, u64), String> {
 
 /// Resolve closure sizes and build the displayed rows. The candidate gate is
 /// applied *before* sizing so closures we won't show are never computed.
+#[allow(clippy::too_many_arguments)]
 fn build_rows(
     groups: &[walk::Group],
     cache: &mut Cache,
@@ -286,18 +310,24 @@ fn build_rows(
     all: bool,
     min_size: u64,
     min_age: u64,
+    kind: Option<walk::SourceKind>,
+    home: Option<&Path>,
 ) -> Vec<Row> {
     let age_of = |g: &walk::Group| now.saturating_sub(g.newest_mtime);
     let candidates: Vec<&walk::Group> = groups
         .iter()
-        .filter(|g| (all || g.deletable()) && age_of(g) >= min_age)
+        .filter(|g| {
+            (all || g.deletable())
+                && age_of(g) >= min_age
+                && kind.is_none_or(|kind| walk::source_kind(g.kind, &g.loc, home) == kind)
+        })
         .collect();
     let sizes = size::group_sizes(&candidates, cache);
     candidates
         .iter()
         .zip(&sizes)
         .filter(|(_, &sz)| sz >= min_size)
-        .map(|(g, &sz)| Row::from_group(g, sz, now))
+        .map(|(g, &sz)| Row::from_group(g, sz, now, home))
         .collect()
 }
 
@@ -319,4 +349,83 @@ fn real_now() -> u64 {
 fn fail(msg: &str) -> ExitCode {
     eprintln!("error: {msg}");
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walk::{Group, Kind, SourceKind};
+
+    fn group(loc: &str, kind: Kind, newest_mtime: u64, protected: bool, sized: bool) -> Group {
+        Group {
+            key: loc.to_string(),
+            loc: loc.to_string(),
+            kind,
+            members: if sized { vec!["/".into()] } else { vec![] },
+            links: vec![loc.to_string()],
+            newest_mtime,
+            count: 1,
+            writable: true,
+            protected,
+        }
+    }
+
+    #[test]
+    fn kind_argument_is_shared_and_validated() {
+        for command in ["list", "delete", "tui"] {
+            assert!(Cli::try_parse_from(["gcan", command, "--kind", "nix-build"]).is_ok());
+            assert!(Cli::try_parse_from(["gcan", command, "--kind", "invalid"]).is_err());
+        }
+        assert!(Cli::try_parse_from(["gcan", "list", "--sort", "kind"]).is_ok());
+        assert!(Cli::try_parse_from(["gcan", "tui", "--sort", "kind"]).is_ok());
+    }
+
+    #[test]
+    fn kind_filter_combines_with_size_age_and_protection() {
+        let groups = vec![
+            group("/a/result", Kind::Single, 10, false, true),
+            group("/b/result", Kind::Single, 90, false, true),
+            group("/c/result", Kind::Single, 10, true, true),
+            group("/d/result", Kind::Single, 10, false, false),
+            group("/e/.direnv/", Kind::Direnv, 10, false, true),
+        ];
+        let mut cache = Cache::empty();
+        cache.groups.insert("/".into(), 2048);
+        let rows = build_rows(
+            &groups,
+            &mut cache,
+            100,
+            false,
+            1024,
+            50,
+            Some(SourceKind::NixBuild),
+            None,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].loc, "/a/result");
+        let rows = build_rows(
+            &groups,
+            &mut cache,
+            100,
+            true,
+            1024,
+            50,
+            Some(SourceKind::NixBuild),
+            None,
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.protected));
+        let rows = build_rows(
+            &groups,
+            &mut cache,
+            100,
+            false,
+            0,
+            0,
+            Some(SourceKind::Direnv),
+            None,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].loc, "/e/.direnv/");
+    }
 }

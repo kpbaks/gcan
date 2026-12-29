@@ -1,6 +1,7 @@
 //! Output modes: table, JSON, print-links, delete.
 
 use crate::format::{human_age, iec_size};
+use crate::walk::{source_kind, SourceKind};
 use clap::ValueEnum;
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -14,13 +15,14 @@ pub enum SortKey {
     Size,
     Name,
     Age,
+    Kind,
 }
 
 impl SortKey {
     /// Natural default direction: size/age descending (biggest/oldest first),
-    /// name ascending (A–Z). `--reverse` (or pressing the key again) flips it.
+    /// name/kind ascending (A–Z). `--reverse` (or pressing the key again) flips it.
     pub fn default_desc(self) -> bool {
-        !matches!(self, SortKey::Name)
+        !matches!(self, SortKey::Name | SortKey::Kind)
     }
 
     pub fn label(self) -> &'static str {
@@ -28,6 +30,7 @@ impl SortKey {
             SortKey::Size => "size",
             SortKey::Name => "name",
             SortKey::Age => "age",
+            SortKey::Kind => "kind",
         }
     }
 }
@@ -39,7 +42,7 @@ pub struct Row {
     pub newest_mtime: u64,
     pub count: usize,
     pub loc: String,
-    pub kind: &'static str,
+    pub kind: SourceKind,
     pub links: Vec<String>,
     pub deletable: bool,
     pub protected: bool,
@@ -48,14 +51,14 @@ pub struct Row {
 
 impl Row {
     /// Build a display row from a group and its resolved closure size.
-    pub fn from_group(g: &crate::walk::Group, size: u64, now: u64) -> Row {
+    pub fn from_group(g: &crate::walk::Group, size: u64, now: u64, home: Option<&Path>) -> Row {
         Row {
             size,
             age: now.saturating_sub(g.newest_mtime),
             newest_mtime: g.newest_mtime,
             count: g.count,
             loc: g.loc.clone(),
-            kind: g.kind.as_str(),
+            kind: source_kind(g.kind, &g.loc, home),
             links: g.links.clone(),
             deletable: g.deletable(),
             protected: g.protected,
@@ -76,6 +79,7 @@ pub fn order(a: &Row, b: &Row, key: SortKey, desc: bool) -> Ordering {
         SortKey::Size => a.size.cmp(&b.size),
         SortKey::Age => a.age.cmp(&b.age),
         SortKey::Name => a.loc.cmp(&b.loc),
+        SortKey::Kind => a.kind.as_str().cmp(b.kind.as_str()),
     };
     let base = if desc { base.reverse() } else { base };
     base.then_with(|| a.loc.cmp(&b.loc))
@@ -85,7 +89,7 @@ pub fn order(a: &Row, b: &Row, key: SortKey, desc: bool) -> Ordering {
 pub fn display_location(row: &Row, home: Option<&Path>) -> String {
     let path = Path::new(&row.loc);
     let home = home.filter(|home| !home.as_os_str().is_empty());
-    let mut loc = match home
+    match home
         .and_then(|home| path.strip_prefix(home).ok())
         .filter(|rest| !rest.components().any(|part| part == Component::ParentDir))
     {
@@ -98,80 +102,7 @@ pub fn display_location(row: &Row, home: Option<&Path>) -> String {
             short
         }
         None => row.loc.clone(),
-    };
-    if row.kind != "single" {
-        return loc;
     }
-
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let parent = path.parent();
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let profiles = parent.is_some_and(|parent| {
-        parent.file_name().is_some_and(|name| name == "profiles")
-            || (parent
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == "per-user")
-                && parent
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == "profiles"))
-    });
-    let home_manager = profiles
-        && name
-            .strip_prefix("home-manager-")
-            .and_then(|s| s.strip_suffix("-link"))
-            .is_some_and(digits);
-    let tack_state = home
-        .and_then(|home| path.strip_prefix(home.join(".local/state/tack")).ok())
-        .is_some_and(|rest| {
-            let mut parts = rest.components();
-            matches!(parts.next(), Some(Component::Normal(_)))
-                && matches!(parts.next(), Some(Component::Normal(s)) if s == "gcroots")
-                && matches!(parts.next(), Some(Component::Normal(_)))
-                && parts.all(|part| matches!(part, Component::Normal(_)))
-        });
-    let tack_project = name == "patched"
-        && parent.and_then(Path::file_name).and_then(|s| s.to_str()) == Some(".tack");
-    let result = name == "result"
-        || name.strip_prefix("result-").is_some_and(|suffix| {
-            let mut parts = suffix.splitn(2, '-');
-            let first = parts.next().unwrap_or("");
-            let output = |s: &str| {
-                s.bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && s.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+')
-                    })
-            };
-            if digits(first) {
-                parts.next().is_none_or(output)
-            } else {
-                output(suffix)
-            }
-        });
-
-    let label = if name == ".pre-commit-config.yaml" {
-        Some("github:cachix/git-hooks.nix")
-    } else if home_manager {
-        Some("home-manager")
-    } else if tack_state || tack_project {
-        Some("github:manic-systems/tack")
-    } else if result {
-        Some("nix build")
-    } else {
-        None
-    };
-
-    if let Some(label) = label {
-        loc.push_str(&format!("  ({label})"));
-    }
-    loc
 }
 
 pub fn render_list_table(
@@ -193,12 +124,13 @@ fn table(
     all: bool,
     presentation: Option<(Option<&Path>, Option<crate::color::Palette>)>,
 ) -> String {
+    const KIND_WIDTH: usize = "home-manager".len();
     let mut s = String::new();
-    let line = |s: &mut String, a: &str, b: &str, c: &str, d: &str| {
-        s.push_str(&format!("{a:>10}  {b:>6}  {c:>5}  {d}\n"));
+    let line = |s: &mut String, a: &str, b: &str, c: &str, d: &str, e: &str| {
+        s.push_str(&format!("{a:>10}  {b:>6}  {c:>5}  {d:<KIND_WIDTH$}  {e}\n"));
     };
-    line(&mut s, "SIZE", "AGE", "ROOTS", "LOCATION");
-    line(&mut s, "----", "---", "-----", "--------");
+    line(&mut s, "SIZE", "AGE", "ROOTS", "KIND", "LOCATION");
+    line(&mut s, "----", "---", "-----", "----", "--------");
 
     let max_size = rows.iter().map(|r| r.size).max().unwrap_or(0);
     let mut total = 0u64;
@@ -219,18 +151,25 @@ fn table(
         }
         let mut size = format!("{:>10}", iec_size(r.size));
         let mut age = format!("{:>6}", human_age(r.age));
+        let mut kind = format!("{:<KIND_WIDTH$}", r.kind.as_str());
         if let Some(palette) = presentation.and_then(|(_, palette)| palette) {
             let (red, green, blue) = crate::color::size_rgb(r.size, max_size, palette);
             size = format!("\x1b[38;2;{red};{green};{blue}m{size}\x1b[0m");
             let (red, green, blue) = crate::color::age_rgb(r.age, palette);
             age = format!("\x1b[38;2;{red};{green};{blue}m{age}\x1b[0m");
+            let (red, green, blue) = crate::color::kind_rgb(r.kind, palette);
+            kind = format!("\x1b[38;2;{red};{green};{blue}m{kind}\x1b[0m");
         }
-        s.push_str(&format!("{}  {}  {:>5}  {}\n", size, age, r.count, loc));
+        s.push_str(&format!(
+            "{}  {}  {:>5}  {}  {}\n",
+            size, age, r.count, kind, loc
+        ));
     }
-    line(&mut s, "----", "", "", "");
+    line(&mut s, "----", "", "", "", "");
     line(
         &mut s,
         &iec_size(total),
+        "",
         "",
         "",
         "TOTAL reclaimable (sum of closures; paths shared across groups counted per-group)",
@@ -267,7 +206,7 @@ pub fn render_json(rows: &[Row], gcroots_dir: &str, now: u64) -> String {
         .iter()
         .map(|r| GroupJson {
             location: &r.loc,
-            kind: r.kind,
+            kind: r.kind.as_str(),
             roots: r.count,
             size_bytes: r.size,
             size_human: iec_size(r.size),
@@ -392,7 +331,7 @@ mod tests {
             newest_mtime: 123,
             count: 1,
             loc: loc.to_string(),
-            kind: "single",
+            kind: source_kind(crate::walk::Kind::Single, loc, None),
             links: vec![loc.to_string()],
             deletable: true,
             protected: false,
@@ -434,112 +373,48 @@ mod tests {
     }
 
     #[test]
-    fn standalone_location_heuristics() {
-        let cases = [
-            (
-                "/project/.pre-commit-config.yaml",
-                "github:cachix/git-hooks.nix",
-            ),
-            ("/project/.pre-commit-config.yaml.bak", ""),
-            ("/project/.pre-commit-config.yml", ""),
-            ("/project/.pre-commit-config.yaml/child", ""),
-            ("/nix/var/nix/profiles/home-manager-42-link", "home-manager"),
-            ("/nix/var/nix/profiles/home-manager-0-link", "home-manager"),
-            (
-                "/nix/var/nix/profiles/per-user/alice/home-manager-1-link",
-                "home-manager",
-            ),
-            (
-                "/nix/var/nix/notprofiles/per-user/alice/home-manager-1-link",
-                "",
-            ),
-            ("/nix/var/nix/profiles/home-manager--link", ""),
-            ("/nix/var/nix/profiles/home-manager-1x-link", ""),
-            ("/nix/var/nix/profiles/home-manager-١-link", ""),
-            ("/nix/var/nix/profiles/home-manager-1-link-old", ""),
-            ("/nix/var/nix/notprofiles/home-manager-1-link", ""),
-            ("/nix/var/nix/profiles/other-home-manager-1-link", ""),
-            ("/home/user/.local/state/tack/abc/gcroots/nixpkgs", "tack"),
-            (
-                "/home/user/.local/state/tack/abc/gcroots/inputs/nixpkgs",
-                "tack",
-            ),
-            ("/home/user/.local/state/tack/abc/gcroots", ""),
-            ("/home/user/.local/state/tack/gcroots/nixpkgs", ""),
-            ("/home/user/.local/state/tack/abc/not-gcroots/nixpkgs", ""),
-            ("/home/other/.local/state/tack/abc/gcroots/nixpkgs", ""),
-            ("/home/user/.local/state/tack/../abc/gcroots/nixpkgs", ""),
-            ("/project/.tack/patched", "tack"),
-            ("/project/.tack/patched/child", ""),
-            ("/project/not.tack/patched", ""),
-            ("/project/.tack/patched-old", ""),
-            ("/project/result", "nix build"),
-            ("/project/result-1", "nix build"),
-            ("/project/result-dev", "nix build"),
-            ("/project/result-2-dev", "nix build"),
-            ("/project/result-12-lib_debug", "nix build"),
-            ("/project/results", ""),
-            ("/project/my-result", ""),
-            ("/project/result-", ""),
-            ("/project/result-1-", ""),
-            ("/project/result--dev", ""),
-            ("/project/result-1dev", "nix build"),
-            ("/project/result-2-3.lib+debug", "nix build"),
-            ("/project/result-1/child", ""),
-        ];
-        for (loc, label) in cases {
-            let short = if loc.contains("/../") {
-                loc.to_string()
-            } else {
-                loc.strip_prefix("/home/user/")
-                    .map_or_else(|| loc.to_string(), |s| format!("~/{s}"))
-            };
-            let expected = if label.is_empty() {
-                short
-            } else {
-                format!("{short}  ({label})")
-            };
-            assert_eq!(
-                display_location(&row(loc), Some(Path::new("/home/user"))),
-                expected,
-                "{loc}"
-            );
-        }
-        let tack = row("/home/user/.local/state/tack/id/gcroots/root");
-        assert_eq!(display_location(&tack, None), tack.loc);
-        assert_eq!(display_location(&tack, Some(Path::new(""))), tack.loc);
-    }
+    fn row_from_group_classifies_with_home_and_preserves_identity() {
+        let mut group = crate::walk::Group {
+            key: "group-key".to_string(),
+            loc: "/home/user/.local/state/tack/id/gcroots/root".to_string(),
+            kind: crate::walk::Kind::Single,
+            members: vec!["/nix/store/member".to_string()],
+            links: vec!["/raw/indirect-root".to_string()],
+            newest_mtime: 123,
+            count: 2,
+            writable: true,
+            protected: false,
+        };
+        let r = Row::from_group(&group, 1024, 500, Some(Path::new("/home/user")));
+        assert_eq!(r.kind.as_str(), "tack");
+        assert_eq!(r.loc, group.loc);
+        assert_eq!(r.links, group.links);
+        assert_eq!(r.key, group.key);
+        assert_eq!(
+            (r.size, r.age, r.newest_mtime, r.count),
+            (1024, 377, 123, 2)
+        );
+        assert!(r.deletable);
+        assert_eq!(
+            Row::from_group(&group, 0, 100, None).kind.as_str(),
+            "unknown"
+        );
+        assert_eq!(Row::from_group(&group, 0, 100, None).age, 0);
 
-    #[test]
-    fn direnv_labels_and_markers_are_preserved() {
-        let mut r = row("/home/user/project/.direnv/  (direnv)");
-        r.kind = "direnv";
-        r.deletable = false;
-        r.protected = true;
+        group.loc = "/home/user/project/.direnv/".to_string();
+        group.kind = crate::walk::Kind::Direnv;
+        group.protected = true;
+        let r = Row::from_group(&group, 0, 500, Some(Path::new("/home/user")));
+        assert_eq!(r.kind.as_str(), "direnv");
         assert_eq!(
             display_location(&r, Some(Path::new("/home/user"))),
-            "~/project/.direnv/  (direnv)"
+            "~/project/.direnv/"
         );
-        assert_eq!(
-            display_location(&r, Some(Path::new("/home/user/project"))),
-            "~/.direnv/  (direnv)"
-        );
-        assert_eq!(
-            display_location(&r, Some(Path::new("/"))),
-            "~/home/user/project/.direnv/  (direnv)"
-        );
+        assert!(!r.deletable);
+        assert!(r.protected);
         let table = render_list_table(&[r], true, Some(Path::new("/home/user")), None);
-        assert!(table.contains("~/project/.direnv/  (direnv)  [protected]"));
+        assert!(table.contains("direnv        ~/project/.direnv/  [protected]"));
         assert!(table.contains("0B"));
-        for loc in [
-            "/home/user/result",
-            "/home/user/.pre-commit-config.yaml",
-            "/project/.tack/patched",
-        ] {
-            let mut r = row(loc);
-            r.kind = "direnv";
-            assert!(!display_location(&r, Some(Path::new("/home/user"))).contains("  ("));
-        }
     }
 
     #[test]
@@ -552,8 +427,18 @@ mod tests {
         second.deletable = false;
         let table = render_list_table(&[first, second], true, Some(Path::new("/home/user")), None);
         let lines: Vec<_> = table.lines().collect();
-        assert_eq!(lines[2], "     1.0KB      1h      1  ~/result  (nix build)");
-        assert_eq!(lines[3], "        9B     90d     20  ~/other  [root-owned]");
+        assert_eq!(
+            lines[0],
+            "      SIZE     AGE  ROOTS  KIND          LOCATION"
+        );
+        assert_eq!(
+            lines[2],
+            "     1.0KB      1h      1  nix-build     ~/result"
+        );
+        assert_eq!(
+            lines[3],
+            "        9B     90d     20  unknown       ~/other  [root-owned]"
+        );
         assert!(lines[5].starts_with("     1.0KB"));
         assert!(!table.contains('\x1b'));
         let mut protected = row("/x");
@@ -563,35 +448,147 @@ mod tests {
     }
 
     #[test]
-    fn list_table_color_wraps_only_padded_size_and_age() {
-        let palette = crate::color::Palette::default();
-        let first = row("/home/user/result");
-        let mut second = row("/home/user/other");
-        second.size = 9;
-        second.age = 90 * 86_400;
-        second.deletable = false;
-        second.protected = true;
-        let rows = [first, second];
+    fn list_table_colors_padded_columns_and_resets_before_location() {
+        let kinds = [
+            SourceKind::Direnv,
+            SourceKind::GitHooks,
+            SourceKind::HomeManager,
+            SourceKind::Tack,
+            SourceKind::NixBuild,
+            SourceKind::Unknown,
+        ];
+        let rows: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| {
+                let mut r = row(&format!("/home/user/{i}"));
+                r.kind = kind;
+                r.size = (i as u64 + 1) * 1024;
+                r.age += i as u64;
+                r
+            })
+            .collect();
         let plain = render_list_table(&rows, true, Some(Path::new("/home/user")), None);
-        let colored = render_list_table(&rows, true, Some(Path::new("/home/user")), Some(palette));
-        let mut expected = plain.clone();
-        for r in &rows {
-            let size = format!("{:>10}", iec_size(r.size));
-            let (red, green, blue) = crate::color::size_rgb(r.size, 1024, palette);
-            let replacement = format!("\x1b[38;2;{red};{green};{blue}m{size}\x1b[0m");
-            assert!(expected.contains(&size));
-            expected = expected.replacen(&size, &replacement, 1);
-            let age = format!("{:>6}", human_age(r.age));
-            let (red, green, blue) = crate::color::age_rgb(r.age, palette);
-            let needle = format!("  {age}  ");
-            let replacement = format!("  \x1b[38;2;{red};{green};{blue}m{age}\x1b[0m  ");
-            assert!(expected.contains(&needle));
-            expected = expected.replacen(&needle, &replacement, 1);
-        }
-        assert_eq!(colored, expected);
-        assert_eq!(colored.matches("\x1b[0m").count(), 4);
         assert!(!plain.contains('\x1b'));
-        assert!(colored.contains("[protected]"));
+        let palettes = [
+            crate::color::Palette::default(),
+            crate::color::Palette {
+                dark: false,
+                background: (255, 255, 255),
+            },
+        ];
+        for palette in palettes {
+            let colored =
+                render_list_table(&rows, true, Some(Path::new("/home/user")), Some(palette));
+            let mut expected = plain.clone();
+            let max_size = rows.iter().map(|r| r.size).max().unwrap();
+            for (i, r) in rows.iter().enumerate() {
+                let size = format!("{:>10}", iec_size(r.size));
+                let (red, green, blue) = crate::color::size_rgb(r.size, max_size, palette);
+                let replacement = format!("\x1b[38;2;{red};{green};{blue}m{size}\x1b[0m");
+                expected = expected.replacen(&size, &replacement, 1);
+                let age = format!("{:>6}", human_age(r.age));
+                let needle = format!("  {age}  ");
+                let (red, green, blue) = crate::color::age_rgb(r.age, palette);
+                let replacement = format!("  \x1b[38;2;{red};{green};{blue}m{age}\x1b[0m  ");
+                expected = expected.replacen(&needle, &replacement, 1);
+                let kind = format!("{:<12}", r.kind.as_str());
+                let needle = format!("{kind}  ~/{i}");
+                let (red, green, blue) = crate::color::kind_rgb(r.kind, palette);
+                let replacement = format!("\x1b[38;2;{red};{green};{blue}m{kind}\x1b[0m  ~/{i}");
+                assert!(expected.contains(&needle));
+                expected = expected.replacen(&needle, &replacement, 1);
+            }
+            assert_eq!(colored, expected);
+            assert_eq!(colored.matches("\x1b[0m").count(), rows.len() * 3);
+        }
+    }
+
+    #[test]
+    fn kind_sort_defaults_ascending_and_preserves_tie_breakers() {
+        let mut rows = [
+            (SourceKind::Unknown, "/z", "unknown"),
+            (SourceKind::Tack, "/z", "tack"),
+            (SourceKind::NixBuild, "/z", "nix-build"),
+            (SourceKind::HomeManager, "/z", "home-manager"),
+            (SourceKind::GitHooks, "/z", "git-hooks"),
+            (SourceKind::Direnv, "/z", "z-key"),
+            (SourceKind::Direnv, "/a", "b-key"),
+            (SourceKind::Direnv, "/a", "a-key"),
+        ]
+        .map(|(kind, loc, key)| {
+            let mut r = row(loc);
+            r.kind = kind;
+            r.key = key.to_string();
+            r
+        });
+        assert!(!SortKey::Kind.default_desc());
+        assert_eq!(SortKey::Kind.label(), "kind");
+        sort_rows(&mut rows, SortKey::Kind, SortKey::Kind.default_desc());
+        let keys = || rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            keys(),
+            [
+                "a-key",
+                "b-key",
+                "z-key",
+                "git-hooks",
+                "home-manager",
+                "nix-build",
+                "tack",
+                "unknown"
+            ]
+        );
+        sort_rows(&mut rows, SortKey::Kind, true);
+        let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "unknown",
+                "tack",
+                "nix-build",
+                "home-manager",
+                "git-hooks",
+                "a-key",
+                "b-key",
+                "z-key"
+            ]
+        );
+    }
+
+    #[test]
+    fn json_uses_source_kinds_and_raw_direnv_location() {
+        let cases = [
+            (SourceKind::Direnv, "/home/user/project/.direnv/", "direnv"),
+            (
+                SourceKind::GitHooks,
+                "/project/.pre-commit-config.yaml",
+                "git-hooks",
+            ),
+            (
+                SourceKind::HomeManager,
+                "/nix/var/nix/profiles/home-manager-1-link",
+                "home-manager",
+            ),
+            (SourceKind::Tack, "/project/.tack/patched", "tack"),
+            (SourceKind::NixBuild, "/project/result", "nix-build"),
+            (SourceKind::Unknown, "/project/other", "unknown"),
+        ];
+        let rows: Vec<_> = cases
+            .iter()
+            .map(|&(kind, loc, _)| {
+                let mut r = row(loc);
+                r.kind = kind;
+                r
+            })
+            .collect();
+        let json: serde_json::Value =
+            serde_json::from_str(&render_json(&rows, "/gcroots", 500)).unwrap();
+        for (i, &(_, loc, kind)) in cases.iter().enumerate() {
+            assert_eq!(json["groups"][i]["location"], loc);
+            assert_eq!(json["groups"][i]["kind"], kind);
+        }
+        assert_eq!(json["total_reclaimable_bytes"], 6 * 1024);
     }
 
     #[test]
@@ -609,6 +606,7 @@ mod tests {
         );
         let json: serde_json::Value = serde_json::from_str(&original_json).unwrap();
         assert_eq!(json["groups"][0]["location"], "/home/user/result-1");
+        assert_eq!(json["groups"][0]["kind"], "nix-build");
         assert_eq!(json["groups"][0]["links"][0], "/raw/indirect-root");
         assert_eq!(r.links, ["/raw/indirect-root"]);
         assert_eq!(r.key, "original-group-key");
@@ -616,8 +614,9 @@ mod tests {
             render_json(std::slice::from_ref(&r), "/gcroots", 500),
             original_json
         );
-        assert!(preview.contains("/home/user/result-1"));
-        assert!(!preview.contains("nix build"));
+        assert!(preview.contains("nix-build     /home/user/result-1"));
+        assert!(!preview.contains('\x1b'));
+        assert!(!preview.contains("~/"));
         assert_eq!(render_table(std::slice::from_ref(&r), true), preview);
         let mut rows = [r, row("/home/user/alpha")];
         sort_rows(&mut rows, SortKey::Name, false);
@@ -638,7 +637,7 @@ mod tests {
         symlink(&target, &untouched).unwrap();
         let selected_str = selected.to_str().unwrap();
         let r = row(selected_str);
-        assert!(display_location(&r, Some(&dir)).contains("nix build"));
+        assert_eq!(display_location(&r, Some(&dir)), "~/result");
         assert!(matches!(
             delete(&[r], true),
             DeleteOutcome::Done {

@@ -43,6 +43,25 @@ pub fn size_rgb(size: u64, max_size: u64, palette: Palette) -> Rgb {
     heat_rgb(heat, palette)
 }
 
+pub fn kind_rgb(kind: crate::walk::SourceKind, palette: Palette) -> (u8, u8, u8) {
+    use crate::walk::SourceKind;
+
+    match (kind, palette.dark) {
+        (SourceKind::Direnv, true) => (63, 185, 80),
+        (SourceKind::Direnv, false) => (26, 127, 55),
+        (SourceKind::GitHooks, true) => (88, 166, 255),
+        (SourceKind::GitHooks, false) => (9, 105, 218),
+        (SourceKind::HomeManager, true) => (188, 140, 255),
+        (SourceKind::HomeManager, false) => (130, 80, 223),
+        (SourceKind::Tack, true) => (240, 136, 62),
+        (SourceKind::Tack, false) => (154, 70, 0),
+        (SourceKind::NixBuild, true) => (57, 197, 207),
+        (SourceKind::NixBuild, false) => (5, 100, 110),
+        (SourceKind::Unknown, true) => (145, 152, 161),
+        (SourceKind::Unknown, false) => (89, 99, 110),
+    }
+}
+
 fn muted(palette: Palette) -> Rgb {
     if palette.dark {
         (145, 152, 161)
@@ -114,6 +133,50 @@ mod tests {
         dark: false,
         background: (255, 255, 255),
     };
+
+    #[test]
+    fn kind_colors_are_distinct_deterministic_and_legible() {
+        use crate::walk::SourceKind;
+
+        fn kinds() -> [SourceKind; 6] {
+            [
+                SourceKind::Direnv,
+                SourceKind::GitHooks,
+                SourceKind::HomeManager,
+                SourceKind::Tack,
+                SourceKind::NixBuild,
+                SourceKind::Unknown,
+            ]
+        }
+
+        fn luminance((r, g, b): Rgb) -> f64 {
+            fn linear(channel: u8) -> f64 {
+                let value = f64::from(channel) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+
+        for palette in [DARK, LIGHT] {
+            let colors = kinds().map(|kind| kind_rgb(kind, palette));
+            assert_eq!(colors, kinds().map(|kind| kind_rgb(kind, palette)));
+            for (index, color) in colors.iter().enumerate() {
+                assert!(
+                    !colors[..index].contains(color),
+                    "duplicate color: {color:?}"
+                );
+                let foreground = luminance(*color);
+                let background = luminance(palette.background);
+                let contrast =
+                    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
+                assert!(contrast >= 4.5, "low contrast for {color:?}: {contrast}");
+            }
+        }
+    }
 
     #[test]
     fn heat_band_boundaries_and_mixes() {

@@ -40,7 +40,7 @@ safely.
 - **Real closure sizes:** roots ranked by the disk they're keeping alive, not their on-disk size.
 - **direnv projects grouped:** one line per project with the true cost, not 30 cryptic hashes.
 - **Interactive TUI:** browse, sort, and delete roots without leaving the keyboard.
-- **Filter by size and age:** `--min-size 1G --min-age 30d` to focus on what's worth clearing.
+- **Filter by size, age, and kind:** `--min-size 1G --min-age 30d --kind direnv` to focus on what's worth clearing.
 - **Safe by default:** never offers system, booted, or current generations for deletion.
 - **Scriptable:** JSON output, paths-only output, and exit codes that play well with shell pipelines.
 
@@ -83,8 +83,12 @@ gcan list --min-size 1G --min-age 30d --sort age
 
 By default `list` only shows roots **you can safely delete**. Add `--all` to see
 the full picture, including the live system and other protected roots (these are
-marked and can never be deleted). You can also sort by `size`, `name`, or `age`
-(`--sort`) and flip the order with `-r`.
+marked and can never be deleted). You can also sort by `size`, `name`, `age`, or
+`kind` (`--sort`) and flip the order with `-r`.
+
+Filter `list`, `delete`, or `tui` with `--kind` to select one of `direnv`,
+`git-hooks`, `home-manager`, `tack`, `nix-build`, or `unknown`. Kinds are inferred
+from root paths; tack's state-directory detection depends on `HOME`.
 
 ### Browse and clean up interactively
 
@@ -97,7 +101,8 @@ This opens a full-screen view you can drive with the keyboard:
 ```
  ↑/↓ (or j/k)  move          s  sort by size       t  show all / only deletable
  Home/End      jump          n  sort by name       r  reverse the order
- D             delete        a  sort by age         q / Esc  quit
+ D             delete        a  sort by age        K  sort by kind
+                                                   q / Esc  quit
 ```
 
 Press **D** on a root to delete it — `gcan` asks for confirmation, removes it, and
@@ -171,7 +176,9 @@ nix-collect-garbage
 - Deletions in the TUI and via `gcan delete` ask for confirmation first.
 
 You can also export the full inventory as JSON (`gcan list --all --format json`)
-to feed into your own scripts or dashboards.
+to feed into your own scripts or dashboards. The JSON `kind` field now contains
+the inferred kind values above instead of `single`/`direnv`; direnv `location`
+no longer includes the ` (direnv)` label.
 
 ## Professional Services
 
