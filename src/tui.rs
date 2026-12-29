@@ -1,15 +1,16 @@
 //! Interactive terminal UI: browse, sort, toggle, and delete GC roots.
 
 use crate::cache::{self, Cache};
+use crate::color::{self, Palette};
 use crate::format::{human_age, iec_size};
-use crate::output::{Row, SortKey, order};
+use crate::output::{display_location, order, Row, SortKey};
 use crate::{size, walk};
-use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row as TRow, Table, TableState};
+use ratatui::Frame;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,8 @@ struct App {
     cache: Cache,
     use_cache: bool,
     now: u64,
+    home: Option<PathBuf>,
+    palette: Option<Palette>,
     rows: Vec<Row>,
     /// Indices into `rows`, filtered and sorted — the visible order.
     view: Vec<usize>,
@@ -45,6 +48,8 @@ impl App {
         min_size: u64,
         min_age: u64,
         sort: SortKey,
+        home: Option<PathBuf>,
+        palette: Option<Palette>,
     ) -> App {
         let rows = resolve_rows(&groups, &mut cache, now);
         let mut app = App {
@@ -52,6 +57,8 @@ impl App {
             cache,
             use_cache,
             now,
+            home,
+            palette,
             rows,
             view: Vec::new(),
             selected: 0,
@@ -159,9 +166,11 @@ pub fn run(
     min_age: u64,
     sort: SortKey,
 ) -> io::Result<()> {
+    let palette = color::detect();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     eprintln!("scanning GC roots…");
     let mut app = App::new(
-        groups, cache, now, dir, use_cache, show_all, min_size, min_age, sort,
+        groups, cache, now, dir, use_cache, show_all, min_size, min_age, sort, home, palette,
     );
 
     let mut terminal = ratatui::init();
@@ -300,9 +309,15 @@ fn table(frame: &mut Frame, area: Rect, app: &App) {
     ])
     .style(Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
 
+    let max_size = app
+        .view
+        .iter()
+        .map(|&i| app.rows[i].size)
+        .max()
+        .unwrap_or(0);
     let rows = app.view.iter().map(|&i| {
         let r = &app.rows[i];
-        let mut loc = r.loc.clone();
+        let mut loc = display_location(r, app.home.as_deref());
         if !r.deletable {
             loc.push_str(if r.protected {
                 "  [protected]"
@@ -315,13 +330,17 @@ fn table(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::new().fg(Color::DarkGray)
         };
-        TRow::new([
-            cell_r(&iec_size(r.size)),
-            cell_r(&human_age(r.age)),
-            cell_r(&r.count.to_string()),
-            Cell::from(loc),
-        ])
-        .style(style)
+        let size_style = app.palette.map(|palette| {
+            let (r, g, b) = color::size_rgb(r.size, max_size, palette);
+            Style::new().fg(Color::Rgb(r, g, b))
+        });
+        let size = cell_r(&iec_size(r.size)).style(size_style.unwrap_or_default());
+        let age_style = app.palette.map(|palette| {
+            let (r, g, b) = color::age_rgb(r.age, palette);
+            Style::new().fg(Color::Rgb(r, g, b))
+        });
+        let age = cell_r(&human_age(r.age)).style(age_style.unwrap_or_default());
+        TRow::new([size, age, cell_r(&r.count.to_string()), Cell::from(loc)]).style(style)
     });
 
     let widths = [
@@ -377,5 +396,195 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
         y: area.y + (area.height - h) / 2,
         width: w,
         height: h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+
+    fn row(loc: &str, age: u64, deletable: bool, protected: bool) -> Row {
+        Row {
+            size: 2048,
+            age,
+            newest_mtime: 0,
+            count: 1,
+            loc: loc.to_string(),
+            kind: "single",
+            links: vec![loc.to_string()],
+            deletable,
+            protected,
+            key: loc.to_string(),
+        }
+    }
+
+    fn app(rows: Vec<Row>, palette: Option<Palette>, home: Option<&str>) -> App {
+        let mut app = App::new(
+            Vec::new(),
+            Cache::empty(),
+            0,
+            Path::new("/"),
+            false,
+            true,
+            0,
+            0,
+            SortKey::Name,
+            home.map(PathBuf::from),
+            palette,
+        );
+        app.rows = rows;
+        app.rebuild_view();
+        app
+    }
+
+    fn render(app: &App) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(120, 18)).unwrap();
+        terminal.draw(|frame| ui(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn line(buffer: &Buffer, y: u16) -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    }
+
+    fn column(buffer: &Buffer, y: u16, text: &str) -> u16 {
+        let symbols: Vec<_> = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        let needle: Vec<_> = text.chars().map(|c| c.to_string()).collect();
+        symbols
+            .windows(needle.len())
+            .position(|window| window.iter().zip(&needle).all(|(a, b)| *a == b))
+            .unwrap() as u16
+    }
+
+    #[test]
+    fn table_uses_home_for_locations() {
+        let app = app(
+            vec![
+                row("/home/test/project/result", 7200, true, false),
+                row("/home/tester/result", 3600, true, false),
+            ],
+            None,
+            Some("/home/test"),
+        );
+        let buffer = render(&app);
+        assert!(line(&buffer, 2).contains("~/project/result"));
+        assert!(line(&buffer, 3).contains("/home/tester/result"));
+
+        let mut no_home = app;
+        no_home.home = None;
+        assert!(line(&render(&no_home), 2).contains("/home/test/project/result"));
+    }
+
+    #[test]
+    fn reverse_keeps_selection_and_highlight() {
+        let mut app = app(
+            vec![row("/a", 7200, true, false), row("/b", 3600, true, false)],
+            None,
+            None,
+        );
+        app.desc = !app.desc;
+        app.rebuild_view();
+        let buffer = render(&app);
+        assert!(line(&buffer, 2).contains("/b"));
+        assert!(line(&buffer, 3).contains("/a"));
+        assert_eq!(app.rows[app.selected_row().unwrap()].loc, "/b");
+        let selected = &buffer[(column(&buffer, 2, "/b"), 2)];
+        let other = &buffer[(column(&buffer, 3, "/a"), 3)];
+        assert!(selected.modifier.contains(Modifier::REVERSED));
+        assert!(!other.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn protected_and_root_owned_markers_and_delete_guards() {
+        let mut app = app(
+            vec![row("/a", 7200, false, true), row("/b", 3600, false, false)],
+            None,
+            None,
+        );
+        let buffer = render(&app);
+        assert!(line(&buffer, 2).contains("/a  [protected]"));
+        assert!(line(&buffer, 3).contains("/b  [root-owned]"));
+        assert_eq!(buffer[(column(&buffer, 2, "/a"), 2)].fg, Color::DarkGray);
+        assert_eq!(buffer[(column(&buffer, 3, "/b"), 3)].fg, Color::DarkGray);
+        request_delete(&mut app);
+        assert!(app.confirm.is_none());
+        assert!(app.status.contains("protected"));
+        move_sel(&mut app, 1);
+        request_delete(&mut app);
+        assert!(app.confirm.is_none());
+        assert!(app.status.contains("root-owned"));
+    }
+
+    #[test]
+    fn size_and_age_cells_use_palette_without_coloring_other_cells() {
+        let palette = Palette::default();
+        let mut smaller = row("/a", 7200, true, false);
+        smaller.size = 1024;
+        let mut app = app(
+            vec![smaller, row("/b", 3600, false, true)],
+            Some(palette),
+            None,
+        );
+        let buffer = render(&app);
+        for (y, age, text) in [(2, 7200, "2h"), (3, 3600, "1h")] {
+            let (r, g, b) = color::age_rgb(age, palette);
+            let cell = &buffer[(column(&buffer, y, text), y)];
+            assert_eq!(cell.fg, Color::Rgb(r, g, b));
+            assert_eq!(cell.modifier.contains(Modifier::REVERSED), y == 2);
+        }
+        for (y, size, text) in [(2, 1024, "1.0KB"), (3, 2048, "2.0KB")] {
+            let (r, g, b) = color::size_rgb(size, 2048, palette);
+            let cell = &buffer[(column(&buffer, y, text), y)];
+            assert_eq!(cell.fg, Color::Rgb(r, g, b));
+            assert_eq!(cell.modifier.contains(Modifier::REVERSED), y == 2);
+        }
+        assert_eq!(buffer[(column(&buffer, 2, "/a"), 2)].fg, Color::Reset);
+        assert_eq!(buffer[(column(&buffer, 3, "/b"), 3)].fg, Color::DarkGray);
+
+        app.show_all = false;
+        app.rebuild_view();
+        let buffer = render(&app);
+        let (r, g, b) = color::size_rgb(1024, 1024, palette);
+        assert_eq!(
+            buffer[(column(&buffer, 2, "1.0KB"), 2)].fg,
+            Color::Rgb(r, g, b)
+        );
+    }
+
+    #[test]
+    fn no_palette_leaves_size_and_age_uncolored() {
+        let app = app(
+            vec![row("/a", 7200, true, false), row("/b", 3600, false, true)],
+            None,
+            None,
+        );
+        let buffer = render(&app);
+        assert_eq!(buffer[(column(&buffer, 2, "2h"), 2)].fg, Color::Reset);
+        assert_eq!(buffer[(column(&buffer, 3, "1h"), 3)].fg, Color::DarkGray);
+        assert_eq!(buffer[(column(&buffer, 2, "2.0KB"), 2)].fg, Color::Reset);
+        assert_eq!(buffer[(column(&buffer, 3, "2.0KB"), 3)].fg, Color::DarkGray);
+    }
+
+    #[test]
+    fn confirmation_keeps_raw_location_and_style() {
+        let mut app = app(
+            vec![row("/home/test/project/result", 7200, true, false)],
+            Some(Palette::default()),
+            Some("/home/test"),
+        );
+        request_delete(&mut app);
+        let buffer = render(&app);
+        assert!(line(&buffer, 2).contains("~/project/result"));
+        let y = 7;
+        assert!(line(&buffer, y).contains("/home/test/project/result"));
+        let cell = &buffer[(column(&buffer, y, "/home/test/project/result"), y)];
+        assert_eq!(cell.fg, Color::Reset);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+        assert!(!cell.modifier.contains(Modifier::REVERSED));
     }
 }

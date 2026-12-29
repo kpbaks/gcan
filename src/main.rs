@@ -1,6 +1,7 @@
 //! gcan — analyze, filter, and prune Nix GC roots.
 
 mod cache;
+mod color;
 mod format;
 mod nix;
 mod output;
@@ -196,7 +197,14 @@ fn main() -> ExitCode {
             save_cache(&g, &cache);
             output::sort_rows(&mut rows, a.sort, a.sort.default_desc() ^ a.reverse);
             match a.format {
-                Format::Table => print!("{}", output::render_table(&rows, a.all)),
+                Format::Table => {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let palette = color::detect();
+                    print!(
+                        "{}",
+                        output::render_list_table(&rows, a.all, home.as_deref(), palette)
+                    );
+                }
                 Format::Json => println!(
                     "{}",
                     output::render_json(&rows, &g.gcroots.to_string_lossy(), now)
