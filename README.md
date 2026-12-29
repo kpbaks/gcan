@@ -74,6 +74,13 @@ List the biggest reclaimable roots:
 gcan list
 ```
 
+**ROOTS** counts GC-root entries grouped in a row. A `1` means one entry;
+more can indicate multiple direnv roots in the same project. Duplicate references
+can also increase the count, even for a standalone root: it is not the number of
+distinct links or store paths, and does not directly indicate reclaimable size.
+The ROOTS color is muted for `1`; larger counts use a heat scale relative to
+the largest count currently shown.
+
 Narrow it down to the things actually worth clearing — say, anything over 1 GB
 that you haven't touched in a month, oldest first:
 

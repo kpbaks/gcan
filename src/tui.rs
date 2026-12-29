@@ -329,6 +329,12 @@ fn table(frame: &mut Frame, area: Rect, app: &App) {
         .map(|&i| app.rows[i].size)
         .max()
         .unwrap_or(0);
+    let max_count = app
+        .view
+        .iter()
+        .map(|&i| app.rows[i].count)
+        .max()
+        .unwrap_or(0);
     let rows = app.view.iter().map(|&i| {
         let r = &app.rows[i];
         let mut loc = display_location(r, app.home.as_deref());
@@ -354,19 +360,17 @@ fn table(frame: &mut Frame, area: Rect, app: &App) {
             Style::new().fg(Color::Rgb(r, g, b))
         });
         let age = cell_r(&human_age(r.age)).style(age_style.unwrap_or_default());
+        let roots_style = app.palette.map(|palette| {
+            let (r, g, b) = color::roots_rgb(r.count, max_count, palette);
+            Style::new().fg(Color::Rgb(r, g, b))
+        });
+        let roots = cell_r(&r.count.to_string()).style(roots_style.unwrap_or_default());
         let kind_style = app.palette.map(|palette| {
             let (r, g, b) = color::kind_rgb(r.kind, palette);
             Style::new().fg(Color::Rgb(r, g, b))
         });
         let kind = Cell::from(r.kind.as_str()).style(kind_style.unwrap_or_default());
-        TRow::new([
-            size,
-            age,
-            cell_r(&r.count.to_string()),
-            kind,
-            Cell::from(loc),
-        ])
-        .style(style)
+        TRow::new([size, age, roots, kind, Cell::from(loc)]).style(style)
     });
 
     let widths = [
@@ -585,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn no_palette_leaves_size_age_and_kind_uncolored() {
+    fn no_palette_leaves_size_age_roots_and_kind_uncolored() {
         let app = app(
             vec![row("/a", 7200, true, false), row("/b", 3600, false, true)],
             None,
@@ -596,6 +600,11 @@ mod tests {
         assert_eq!(buffer[(column(&buffer, 3, "1h"), 3)].fg, Color::DarkGray);
         assert_eq!(buffer[(column(&buffer, 2, "2.0KB"), 2)].fg, Color::Reset);
         assert_eq!(buffer[(column(&buffer, 3, "2.0KB"), 3)].fg, Color::DarkGray);
+        let roots_x = column(&buffer, 1, "ROOTS") + 4;
+        assert_eq!(buffer[(roots_x, 2)].fg, Color::Reset);
+        assert_eq!(buffer[(roots_x, 3)].fg, Color::DarkGray);
+        assert!(buffer[(roots_x, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(!buffer[(roots_x, 3)].modifier.contains(Modifier::REVERSED));
         assert_eq!(buffer[(column(&buffer, 2, "unknown"), 2)].fg, Color::Reset);
         assert_eq!(
             buffer[(column(&buffer, 3, "unknown"), 3)].fg,
@@ -604,6 +613,110 @@ mod tests {
         assert!(buffer[(column(&buffer, 2, "unknown"), 2)]
             .modifier
             .contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn roots_cells_use_visible_scale_and_preserve_row_styles() {
+        for palette in [
+            Palette::default(),
+            Palette {
+                dark: false,
+                background: (255, 255, 255),
+            },
+        ] {
+            let mut rows = vec![
+                row("/a", 3600, true, false),
+                row("/b", 3600, false, true),
+                row("/c", 3600, true, false),
+            ];
+            rows[1].count = 6;
+            rows[2].count = 11;
+            let mut app = app(rows, Some(palette), None);
+            let buffer = render(&app);
+            let roots_x = column(&buffer, 1, "ROOTS") + 4;
+            for (y, count) in [(2, 1), (3, 6), (4, 11)] {
+                let (r, g, b) = color::roots_rgb(count, 11, palette);
+                let cell = &buffer[(roots_x, y)];
+                assert_eq!(
+                    cell.symbol(),
+                    count.to_string().chars().last().unwrap().to_string()
+                );
+                assert_eq!(cell.fg, Color::Rgb(r, g, b));
+                assert_eq!(cell.modifier.contains(Modifier::REVERSED), y == 2);
+            }
+            assert_eq!(buffer[(column(&buffer, 3, "/b"), 3)].fg, Color::DarkGray);
+            assert!(line(&buffer, 3).contains("[protected]"));
+            app.selected = 1;
+            let buffer = render(&app);
+            assert!(buffer[(roots_x, 3)].modifier.contains(Modifier::REVERSED));
+            assert_eq!(buffer[(column(&buffer, 3, "/b"), 3)].fg, Color::DarkGray);
+        }
+    }
+
+    #[test]
+    fn roots_scale_tracks_filtered_view() {
+        let palette = Palette::default();
+        let mut rows = vec![
+            row("/a", 3600, true, false),
+            row("/b", 3600, true, false),
+            row("/c", 3600, false, true),
+        ];
+        rows[1].count = 6;
+        rows[2].count = 11;
+        rows[0].kind = walk::SourceKind::Direnv;
+        rows[1].kind = walk::SourceKind::Direnv;
+        let mut app = app(rows, Some(palette), None);
+        let buffer = render(&app);
+        let roots_x = column(&buffer, 1, "ROOTS") + 4;
+        let (r, g, b) = color::roots_rgb(6, 11, palette);
+        assert_eq!(buffer[(roots_x, 3)].fg, Color::Rgb(r, g, b));
+
+        app.show_all = false;
+        app.rebuild_view();
+        let buffer = render(&app);
+        let (r, g, b) = color::roots_rgb(6, 6, palette);
+        assert_eq!(buffer[(roots_x, 3)].fg, Color::Rgb(r, g, b));
+        assert_ne!(
+            color::roots_rgb(6, 11, palette),
+            color::roots_rgb(6, 6, palette)
+        );
+
+        app.show_all = true;
+        app.kind = Some(walk::SourceKind::Direnv);
+        app.rebuild_view();
+        let buffer = render(&app);
+        assert_eq!(buffer[(roots_x, 3)].fg, Color::Rgb(r, g, b));
+    }
+
+    #[test]
+    fn roots_empty_and_all_one_views_are_muted() {
+        for palette in [
+            Palette::default(),
+            Palette {
+                dark: false,
+                background: (255, 255, 255),
+            },
+        ] {
+            let empty = render(&app(Vec::new(), Some(palette), None));
+            assert!(line(&empty, 1).contains("ROOTS"));
+            assert!(!empty[(0, 2)].modifier.contains(Modifier::REVERSED));
+
+            let buffer = render(&app(
+                vec![row("/a", 3600, true, false), row("/b", 3600, true, false)],
+                Some(palette),
+                None,
+            ));
+            let roots_x = column(&buffer, 1, "ROOTS") + 4;
+            let (r, g, b) = color::size_rgb(0, 0, palette);
+            for y in [2, 3] {
+                assert_eq!(buffer[(roots_x, y)].fg, Color::Rgb(r, g, b));
+            }
+
+            let mut zero = row("/zero", 3600, true, false);
+            zero.count = 0;
+            let buffer = render(&app(vec![zero], Some(palette), None));
+            assert_eq!(buffer[(roots_x, 2)].fg, Color::Rgb(r, g, b));
+        }
     }
 
     #[test]

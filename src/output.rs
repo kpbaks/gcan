@@ -133,6 +133,7 @@ fn table(
     line(&mut s, "----", "---", "-----", "----", "--------");
 
     let max_size = rows.iter().map(|r| r.size).max().unwrap_or(0);
+    let max_count = rows.iter().map(|r| r.count).max().unwrap_or(0);
     let mut total = 0u64;
     for r in rows {
         if r.deletable {
@@ -151,18 +152,21 @@ fn table(
         }
         let mut size = format!("{:>10}", iec_size(r.size));
         let mut age = format!("{:>6}", human_age(r.age));
+        let mut roots = format!("{:>5}", r.count);
         let mut kind = format!("{:<KIND_WIDTH$}", r.kind.as_str());
         if let Some(palette) = presentation.and_then(|(_, palette)| palette) {
             let (red, green, blue) = crate::color::size_rgb(r.size, max_size, palette);
             size = format!("\x1b[38;2;{red};{green};{blue}m{size}\x1b[0m");
             let (red, green, blue) = crate::color::age_rgb(r.age, palette);
             age = format!("\x1b[38;2;{red};{green};{blue}m{age}\x1b[0m");
+            let (red, green, blue) = crate::color::roots_rgb(r.count, max_count, palette);
+            roots = format!("\x1b[38;2;{red};{green};{blue}m{roots}\x1b[0m");
             let (red, green, blue) = crate::color::kind_rgb(r.kind, palette);
             kind = format!("\x1b[38;2;{red};{green};{blue}m{kind}\x1b[0m");
         }
         s.push_str(&format!(
-            "{}  {}  {:>5}  {}  {}\n",
-            size, age, r.count, kind, loc
+            "{}  {}  {}  {}  {}\n",
+            size, age, roots, kind, loc
         ));
     }
     line(&mut s, "----", "", "", "", "");
@@ -465,6 +469,7 @@ mod tests {
                 r.kind = kind;
                 r.size = (i as u64 + 1) * 1024;
                 r.age += i as u64;
+                r.count = [0, 1, 2, 6, 20, 123456][i];
                 r
             })
             .collect();
@@ -482,6 +487,7 @@ mod tests {
                 render_list_table(&rows, true, Some(Path::new("/home/user")), Some(palette));
             let mut expected = plain.clone();
             let max_size = rows.iter().map(|r| r.size).max().unwrap();
+            let max_count = rows.iter().map(|r| r.count).max().unwrap();
             for (i, r) in rows.iter().enumerate() {
                 let size = format!("{:>10}", iec_size(r.size));
                 let (red, green, blue) = crate::color::size_rgb(r.size, max_size, palette);
@@ -493,6 +499,13 @@ mod tests {
                 let replacement = format!("  \x1b[38;2;{red};{green};{blue}m{age}\x1b[0m  ");
                 expected = expected.replacen(&needle, &replacement, 1);
                 let kind = format!("{:<12}", r.kind.as_str());
+                let roots = format!("{:>5}", r.count);
+                let needle = format!("  {roots}  {kind}  ~/{i}");
+                let (red, green, blue) = crate::color::roots_rgb(r.count, max_count, palette);
+                let replacement =
+                    format!("  \x1b[38;2;{red};{green};{blue}m{roots}\x1b[0m  {kind}  ~/{i}");
+                assert!(expected.contains(&needle));
+                expected = expected.replacen(&needle, &replacement, 1);
                 let needle = format!("{kind}  ~/{i}");
                 let (red, green, blue) = crate::color::kind_rgb(r.kind, palette);
                 let replacement = format!("\x1b[38;2;{red};{green};{blue}m{kind}\x1b[0m  ~/{i}");
@@ -500,7 +513,57 @@ mod tests {
                 expected = expected.replacen(&needle, &replacement, 1);
             }
             assert_eq!(colored, expected);
-            assert_eq!(colored.matches("\x1b[0m").count(), rows.len() * 3);
+            assert_eq!(colored.matches("\x1b[0m").count(), rows.len() * 4);
+        }
+    }
+
+    #[test]
+    fn list_roots_use_displayed_max_and_muted_baseline() {
+        let palettes = [
+            crate::color::Palette::default(),
+            crate::color::Palette {
+                dark: false,
+                background: (255, 255, 255),
+            },
+        ];
+        for palette in palettes {
+            let empty = render_list_table(&[], false, None, Some(palette));
+            assert_eq!(empty, render_table(&[], false));
+            assert!(!empty.contains('\x1b'));
+
+            let colored_roots = |count: usize, rgb: (u8, u8, u8)| {
+                let (red, green, blue) = rgb;
+                format!("\x1b[38;2;{red};{green};{blue}m{count:>5}\x1b[0m")
+            };
+            let muted = crate::color::size_rgb(0, 1, palette);
+            let strongest = crate::color::size_rgb(1, 1, palette);
+            let mut rows = [row("/a"), row("/b"), row("/c")];
+            for count in [0, 1] {
+                for r in &mut rows {
+                    r.count = count;
+                }
+                let output = render_list_table(&rows, false, None, Some(palette));
+                assert_eq!(
+                    output.matches(&colored_roots(count, muted)).count(),
+                    rows.len()
+                );
+            }
+
+            rows[0].count = 1;
+            rows[1].count = 2;
+            rows[2].count = 5;
+            let output = render_list_table(&rows, false, None, Some(palette));
+            assert!(output.contains(&colored_roots(1, muted)));
+            assert!(output.contains(&colored_roots(2, crate::color::size_rgb(1, 4, palette))));
+            assert!(output.contains(&colored_roots(5, strongest)));
+            let subset = render_list_table(&rows[..2], false, None, Some(palette));
+            assert!(subset.contains(&colored_roots(2, strongest)));
+            assert_ne!(crate::color::size_rgb(1, 4, palette), strongest);
+
+            rows[2].count = usize::MAX;
+            let output = render_list_table(&rows, false, None, Some(palette));
+            assert!(output.contains(&colored_roots(usize::MAX, strongest)));
+            assert!(!render_list_table(&rows, false, None, None).contains('\x1b'));
         }
     }
 
@@ -594,6 +657,7 @@ mod tests {
     #[test]
     fn json_sort_and_delete_preview_keep_original_identity() {
         let mut r = row("/home/user/result-1");
+        r.count = 20;
         r.links = vec!["/raw/indirect-root".to_string()];
         r.key = "original-group-key".to_string();
         let original_json = render_json(std::slice::from_ref(&r), "/gcroots", 500);
@@ -602,7 +666,7 @@ mod tests {
             std::slice::from_ref(&r),
             true,
             Some(Path::new("/home/user")),
-            None,
+            Some(crate::color::Palette::default()),
         );
         let json: serde_json::Value = serde_json::from_str(&original_json).unwrap();
         assert_eq!(json["groups"][0]["location"], "/home/user/result-1");
@@ -614,7 +678,10 @@ mod tests {
             render_json(std::slice::from_ref(&r), "/gcroots", 500),
             original_json
         );
-        assert!(preview.contains("nix-build     /home/user/result-1"));
+        assert_eq!(
+            preview.lines().nth(2).unwrap(),
+            "     1.0KB      1h     20  nix-build     /home/user/result-1"
+        );
         assert!(!preview.contains('\x1b'));
         assert!(!preview.contains("~/"));
         assert_eq!(render_table(std::slice::from_ref(&r), true), preview);

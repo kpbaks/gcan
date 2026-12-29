@@ -43,6 +43,14 @@ pub fn size_rgb(size: u64, max_size: u64, palette: Palette) -> Rgb {
     heat_rgb(heat, palette)
 }
 
+pub fn roots_rgb(count: usize, max_count: usize, palette: Palette) -> Rgb {
+    size_rgb(
+        u64::try_from(count.saturating_sub(1)).unwrap_or(u64::MAX),
+        u64::try_from(max_count.saturating_sub(1)).unwrap_or(u64::MAX),
+        palette,
+    )
+}
+
 pub fn kind_rgb(kind: crate::walk::SourceKind, palette: Palette) -> (u8, u8, u8) {
     use crate::walk::SourceKind;
 
@@ -250,6 +258,44 @@ mod tests {
             assert_eq!(size_rgb(100, 100, palette), (194, 78, 0));
             assert_eq!(size_rgb(u64::MAX, u64::MAX, palette), (194, 78, 0));
             assert_eq!(size_rgb(u64::MAX, 1, palette), (194, 78, 0));
+        }
+    }
+
+    #[test]
+    fn roots_heat_uses_relative_count_above_one() {
+        for (palette, muted, intermediate) in [
+            (DARK, (145, 152, 161), (174, 108, 64)),
+            (LIGHT, (89, 99, 110), (152, 86, 44)),
+        ] {
+            assert_eq!(roots_rgb(0, 0, palette), muted);
+            assert_eq!(roots_rgb(0, 1, palette), muted);
+            assert_eq!(roots_rgb(1, 1, palette), muted);
+            assert_eq!(roots_rgb(0, 2, palette), muted);
+            assert_eq!(roots_rgb(1, 2, palette), muted);
+            assert_eq!(roots_rgb(2, 2, palette), (194, 78, 0));
+            assert_eq!(roots_rgb(1, 11, palette), muted);
+            assert_eq!(roots_rgb(2, 11, palette), size_rgb(1, 10, palette));
+            assert_eq!(roots_rgb(6, 11, palette), intermediate);
+            assert_eq!(roots_rgb(11, 11, palette), (194, 78, 0));
+            assert_eq!(roots_rgb(12, 11, palette), (194, 78, 0));
+        }
+    }
+
+    #[test]
+    fn roots_heat_handles_large_counts() {
+        for (palette, muted) in [(DARK, (145, 152, 161)), (LIGHT, (89, 99, 110))] {
+            let step = (usize::MAX - 1) / 10;
+            assert_eq!(roots_rgb(step, usize::MAX, palette), muted);
+            assert_eq!(
+                roots_rgb(step + 2, usize::MAX, palette),
+                size_rgb(1, 10, palette)
+            );
+            assert_eq!(
+                roots_rgb(usize::MAX / 2 + 1, usize::MAX, palette),
+                size_rgb(1, 2, palette)
+            );
+            assert_eq!(roots_rgb(usize::MAX, usize::MAX, palette), (194, 78, 0));
+            assert_eq!(roots_rgb(usize::MAX, 2, palette), (194, 78, 0));
         }
     }
 
